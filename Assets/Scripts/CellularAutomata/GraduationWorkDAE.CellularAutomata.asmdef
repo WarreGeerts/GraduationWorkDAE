@@ -1,0 +1,16 @@
+{
+    "name": "GraduationWorkDAE.CellularAutomata",
+    "rootNamespace": "GraduationWorkDAE.CellularAutomata",
+    "references": [
+        "GUID:c0f3095c1bf0bb044a043300250c5b88"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

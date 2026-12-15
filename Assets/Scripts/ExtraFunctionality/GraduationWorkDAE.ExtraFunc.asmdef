@@ -1,0 +1,14 @@
+{
+    "name": "GraduationWorkDAE.ExtraFunc",
+    "rootNamespace": "GraduationWorkDAE.ExtraFunc",
+    "references": [],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

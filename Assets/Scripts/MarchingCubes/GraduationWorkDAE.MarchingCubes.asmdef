@@ -1,0 +1,16 @@
+{
+    "name": "GraduationWorkDAE.MarchingCubes",
+    "rootNamespace": "GraduationWorkDAE.MarchingCubes",
+    "references": [
+        "GUID:5ede6e02d47ef664eb4f2025874cd358"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
