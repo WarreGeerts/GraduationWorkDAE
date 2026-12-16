@@ -23,13 +23,21 @@ namespace GraduationWorkDAE.CellularAutomata
 
         [SerializeField, Range(1, 10)] private int iterations = 5;
 
-        [Header("Debug")] [SerializeField] private float debugSphereRadius = 0.5f;
+        [Header("Debug")] 
+        [SerializeField] private bool toggleDebug = true;
+        [SerializeField] private float debugSphereRadius = 0.5f;
         [SerializeField] private bool toggleSliceView = false;
         [SerializeField, Range(0, 100)] private int slice = 0;
         [SerializeField] private bool switchDebugSphere = false;
 
-        private int[] _densityGrid;
-        private int[] _densityGridBuffer;
+        private int[,,] _densityGrid;
+        public int[,,] Density => _densityGrid;
+
+        public event Action DensityFilled;
+
+        private int[,,] _densityGridBuffer;
+
+        public Vector3Int Size => caveDimensions;
 
         private static readonly Vector3Int[] NeighborIndices =
         {
@@ -83,24 +91,28 @@ namespace GraduationWorkDAE.CellularAutomata
         {
             Random.InitState(seed);
             _densityGrid = WhiteNoiseGrid(caveDimensions, fillPercentage);
-            _densityGridBuffer = new int[_densityGrid.Length];
-
+            _densityGridBuffer = new int[caveDimensions.x + 1, caveDimensions.y + 1, caveDimensions.z + 1];
+            
             for (int i = 0; i < iterations; i++)
             {
-                CaIteration(caveDimensions, _densityGrid, _densityGridBuffer, NeighborIndices,surviveThreshold,birthThreshold);
+                CaIteration(caveDimensions, _densityGrid, _densityGridBuffer, NeighborIndices, surviveThreshold,
+                    birthThreshold);
                 (_densityGrid, _densityGridBuffer) = (_densityGridBuffer, _densityGrid);
             }
 
+            SealBorder(_densityGrid);
             KeepLargestAirRegion(caveDimensions, _densityGrid);
+
+            DensityFilled?.Invoke();
         }
 
-        private static int[] WhiteNoiseGrid(Vector3Int dimensions, float fillPercent)
+        private static int[,,] WhiteNoiseGrid(Vector3Int dimensions, float fillPercent)
         {
             int width = dimensions.x + 1;
             int height = dimensions.y + 1;
             int depth = dimensions.z + 1;
 
-            var grid = new int[width * height * depth];
+            var grid = new int[width, height, depth];
 
             for (int z = 0; z < depth; z++)
             {
@@ -108,12 +120,10 @@ namespace GraduationWorkDAE.CellularAutomata
                 {
                     for (int x = 0; x < width; x++)
                     {
-                        int gridIndex = x + y * width + z * width * height;
-
                         if (Random.value < fillPercent)
-                            grid[gridIndex] = 1;
+                            grid[x, y, z] = 1;
                         else
-                            grid[gridIndex] = 0;
+                            grid[x, y, z] = 0;
                     }
                 }
             }
@@ -121,7 +131,7 @@ namespace GraduationWorkDAE.CellularAutomata
             return grid;
         }
 
-        private static void CaIteration(Vector3Int dimensions, int[] grid, int[] gridBuffer, 
+        private static void CaIteration(Vector3Int dimensions, int[,,] grid, int[,,] gridBuffer,
             Vector3Int[] neighborIndices, int sThreshold, int bThreshold)
         {
             int width = dimensions.x + 1;
@@ -135,91 +145,86 @@ namespace GraduationWorkDAE.CellularAutomata
                     for (int x = 0; x < width; x++)
                     {
                         Vector3Int cellIndex = new Vector3Int(x, y, z);
-                        int gridIndex = x + y * width + z * width * height;
                         int amountAlive = 0;
 
                         foreach (var neighborIndex in neighborIndices)
                         {
                             Vector3Int neighbor = cellIndex + neighborIndex;
 
-                            int neighborGridIndex = (neighbor.x) +
-                                                    (neighbor.y) * width +
-                                                    (neighbor.z) * width * height;
-
                             if (neighbor.x < 0 || neighbor.x >= width ||
                                 neighbor.y < 0 || neighbor.y >= height ||
                                 neighbor.z < 0 || neighbor.z >= depth ||
-                                grid[neighborGridIndex] == 1)
+                                grid[neighbor.x, neighbor.y, neighbor.z] == 1)
                             {
                                 amountAlive++;
                             }
                         }
 
-                        if (grid[gridIndex] == 1)
-                            gridBuffer[gridIndex] = amountAlive >= sThreshold ? 1 : 0;
+                        if (grid[x, y, z] == 1)
+                            gridBuffer[x, y, z] = amountAlive >= sThreshold ? 1 : 0;
                         else
-                            gridBuffer[gridIndex] = amountAlive >= bThreshold ? 1 : 0;
+                            gridBuffer[x, y, z] = amountAlive >= bThreshold ? 1 : 0;
                     }
                 }
             }
         }
 
-        private static int FloodFill(Vector3Int dimensions, int[] grid, int startIndex, int newValue)
+        private static int FloodFill(Vector3Int dimensions, int[,,] grid, Vector3Int start, int newValue)
         {
             int width = dimensions.x + 1;
             int height = dimensions.y + 1;
             int depth = dimensions.z + 1;
 
-            int target = grid[startIndex];
+            int target = grid[start.x, start.y, start.z];
             if (target == newValue) return 0;
 
-            var queue = new Queue<int>();
-            grid[startIndex] = newValue;
-            queue.Enqueue(startIndex);
+            var queue = new Queue<Vector3Int>();
+            grid[start.x, start.y, start.z] = newValue;
+            queue.Enqueue(start);
             int count = 1;
 
             while (queue.Count > 0)
             {
-                int index = queue.Dequeue();
+                Vector3Int cell = queue.Dequeue();
 
-                int x = index % width;
-                int y = (index / width) % height;
-                int z = index / (width * height);
-
-                foreach (var d in AdjacentNeighbors)
+                foreach (var offset in AdjacentNeighbors)
                 {
-                    int nx = x + d.x;
-                    int ny = y + d.y;
-                    int nz = z + d.z;
+                    Vector3Int n = cell + offset;
 
-                    if ((uint)nx >= (uint)width || (uint)ny >= (uint)height || (uint)nz >= (uint)depth)
+                    if (n.x < 0 || n.x >= width ||
+                        n.y < 0 || n.y >= height ||
+                        n.z < 0 || n.z >= depth)
                         continue;
 
-                    int neighborIndex = nx + ny * width + nz * width * height;
+                    if (grid[n.x, n.y, n.z] != target)
+                        continue;
 
-                    if (grid[neighborIndex] == target)
-                    {
-                        grid[neighborIndex] = newValue;
-                        queue.Enqueue(neighborIndex);
-                        count++;
-                    }
+                    grid[n.x, n.y, n.z] = newValue;
+                    queue.Enqueue(n);
+                    count++;
                 }
             }
 
             return count;
         }
 
-        private static void KeepLargestAirRegion(Vector3Int dimensions, int[] grid)
+        private static void KeepLargestAirRegion(Vector3Int dimensions, int[,,] grid)
         {
+            int width = dimensions.x + 1;
+            int height = dimensions.y + 1;
+            int depth = dimensions.z + 1;
+
             int nextLabel = 2;
             int largestLabel = -1;
             int largestSize = 0;
 
-            for (int i = 0; i < grid.Length; i++)
+            for (int z = 0; z < depth; z++)
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
             {
-                if (grid[i] != 0) continue;
+                if (grid[x, y, z] != 0) continue;
 
-                int size = FloodFill(dimensions, grid, i, nextLabel);
+                int size = FloodFill(dimensions, grid, new Vector3Int(x, y, z), nextLabel);
                 if (size > largestSize)
                 {
                     largestSize = size;
@@ -229,15 +234,34 @@ namespace GraduationWorkDAE.CellularAutomata
                 nextLabel++;
             }
 
-            for (int i = 0; i < grid.Length; i++)
+            for (int z = 0; z < depth; z++)
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
             {
-                if (grid[i] >= 2)
-                    grid[i] = (grid[i] == largestLabel) ? 0 : 1;
+                if (grid[x, y, z] >= 2)
+                    grid[x, y, z] = grid[x, y, z] == largestLabel ? 0 : 1;
             }
         }
 
+        private static void SealBorder(int[,,] grid)
+        {
+            int width = grid.GetLength(0);
+            int height = grid.GetLength(1);
+            int depth = grid.GetLength(2);
+
+            for (int z = 0; z < depth; z++)
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                if (x == 0 || y == 0 || z == 0 ||
+                    x == width - 1 || y == height - 1 || z == depth - 1)
+                    grid[x, y, z] = 1;
+            }
+        }
+        
         private void OnDrawGizmos()
         {
+            if (toggleDebug) return;
             if (_densityGrid == null || _densityGrid.Length == 0) return;
 
             int width = caveDimensions.x + 1;
@@ -253,12 +277,12 @@ namespace GraduationWorkDAE.CellularAutomata
                         {
                             if (switchDebugSphere)
                             {
-                                if (_densityGrid[x + y * width + slice * width * height] == 0)
+                                if (_densityGrid[x, y, slice] == 0)
                                     Gizmos.DrawSphere(new Vector3(x, y, slice), debugSphereRadius);
                             }
                             else
                             {
-                                if (_densityGrid[x + y * width + slice * width * height] == 1)
+                                if (_densityGrid[x, y, slice] == 1)
                                     Gizmos.DrawSphere(new Vector3(x, y, slice), debugSphereRadius);
                             }
                         }
@@ -274,12 +298,12 @@ namespace GraduationWorkDAE.CellularAutomata
                         {
                             if (switchDebugSphere)
                             {
-                                if (_densityGrid[x + y * width + z * width * height] == 0)
+                                if (_densityGrid[x, y, z] == 0)
                                     Gizmos.DrawSphere(new Vector3(x, y, z), debugSphereRadius);
                             }
                             else
                             {
-                                if (_densityGrid[x + y * width + z * width * height] == 1)
+                                if (_densityGrid[x, y, z] == 1)
                                     Gizmos.DrawSphere(new Vector3(x, y, z), debugSphereRadius);
                             }
                         }
