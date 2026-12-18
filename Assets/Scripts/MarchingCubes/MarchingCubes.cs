@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Unity.Collections;
+using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Scripting;
@@ -15,16 +16,13 @@ namespace GraduationWorkDAE.MarchingCubes
         [SerializeField, RequiredMember] private MeshCollider meshCollider;
 
         private const float IsoLevel = 0.5f;
-
-        // size = amount of cells per axis (the CA's caveDimensions)
-        // the density grid has one more point than cells per axis, so its real size is size + 1
+        
         public void Build(NativeArray<int> density, Vector3Int size, Vector3Int start, Vector3Int end)
         {
             var vertices = new List<Vector3>();
             var normals = new List<Vector3>();
             var indices = new List<int>();
 
-            // width, height, depth of the flat density grid
             Vector3Int dims = size + Vector3Int.one;
 
             for (int x = start.x; x < end.x; x++)
@@ -40,8 +38,29 @@ namespace GraduationWorkDAE.MarchingCubes
             if (vertices.Count > 0)
                 CreateMesh(vertices, indices, normals, ref meshFilter, ref meshCollider);
         }
+        
+        public void ApplyMesh(NativeArray<float3> vertices, NativeArray<float3> normals, NativeArray<int> indices,
+            int start, int count)
+        {
+            var mesh = new Mesh();
 
-        // flat index into the density grid, dims = (width, height, depth)
+            if (count > 65535)
+                mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+
+            mesh.SetVertices(vertices, start, count);
+            mesh.SetNormals(normals, start, count);
+            mesh.SetIndices(indices, 0, count, MeshTopology.Triangles, 0);
+
+            meshFilter.mesh = mesh;
+            meshCollider.sharedMesh = mesh;
+        }
+
+        private void OnDestroy()
+        {
+            if (meshFilter != null && meshFilter.sharedMesh != null)
+                Destroy(meshFilter.sharedMesh);
+        }
+
         private static int Index(Vector3Int dims, int x, int y, int z)
         {
             return x + y * dims.x + z * dims.x * dims.y;
