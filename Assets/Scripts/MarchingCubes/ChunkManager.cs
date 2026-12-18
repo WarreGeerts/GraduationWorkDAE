@@ -25,7 +25,8 @@ namespace GraduationWorkDAE.MarchingCubes
 
                 var chunk = Instantiate(chunkPrefab, transform);
                 chunk.name = $"Chunk {start}";
-                chunk.Build(densityGrid.Density, start, end);
+                chunk.Build(densityGrid.Density, densityGrid.Size, start, end);
+                
             }
         }
     }

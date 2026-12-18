@@ -1,12 +1,15 @@
 using System;
-using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Jobs;
+using Unity.Mathematics;
 using UnityEngine;
-using Random = UnityEngine.Random;
 
 namespace GraduationWorkDAE.CellularAutomata
 {
     public class DensityGridCA : MonoBehaviour
     {
+        private const int BatchSize = 64; // tune this when you benchmark
+
         [Header("White Noise")] [SerializeField, Range(0, 1)]
         private float fillPercentage = 0.55f;
 
@@ -23,291 +26,177 @@ namespace GraduationWorkDAE.CellularAutomata
 
         [SerializeField, Range(1, 10)] private int iterations = 5;
 
-        [Header("Debug")] 
-        [SerializeField] private bool toggleDebug = true;
+        [Header("Performance")]
+        [SerializeField, Tooltip("On: Burst-compiled jobs. Off: plain C# on the main thread (baseline).")]
+        private bool useBurstJobs = true;
+
+        [SerializeField, Tooltip("Log how long generation took, and how many solid cells the result has.")]
+        private bool logTiming = true;
+
+        [Header("Debug")] [SerializeField] private bool toggleDebug = true;
         [SerializeField] private float debugSphereRadius = 0.5f;
         [SerializeField] private bool toggleSliceView = false;
         [SerializeField, Range(0, 100)] private int slice = 0;
         [SerializeField] private bool switchDebugSphere = false;
 
-        private int[,,] _densityGrid;
-        public int[,,] Density => _densityGrid;
+        // Flat grid: index = x + y * width + z * width * height, with width/height/depth = dimensions + 1
+        private NativeArray<int> _density;
+        public NativeArray<int> Density => _density;
+        public Vector3Int Size => caveDimensions;
 
         public event Action DensityFilled;
 
-        private int[,,] _densityGridBuffer;
+        public int Index(int x, int y, int z) =>
+            x + y * (caveDimensions.x + 1) + z * (caveDimensions.x + 1) * (caveDimensions.y + 1);
 
-        public Vector3Int Size => caveDimensions;
-
-        private static readonly Vector3Int[] NeighborIndices =
-        {
-            //front
-            new Vector3Int(-1, 1, 1),
-            new Vector3Int(0, 1, 1),
-            new Vector3Int(1, 1, 1),
-
-            new Vector3Int(-1, 0, 1),
-            new Vector3Int(0, 0, 1),
-            new Vector3Int(1, 0, 1),
-
-            new Vector3Int(-1, -1, 1),
-            new Vector3Int(0, -1, 1),
-            new Vector3Int(1, -1, 1),
-
-            //middle
-            new Vector3Int(-1, 1, 0),
-            new Vector3Int(0, 1, 0),
-            new Vector3Int(1, 1, 0),
-
-            new Vector3Int(-1, 0, 0),
-            new Vector3Int(1, 0, 0),
-
-            new Vector3Int(-1, -1, 0),
-            new Vector3Int(0, -1, 0),
-            new Vector3Int(1, -1, 0),
-
-            //back
-            new Vector3Int(-1, 1, -1),
-            new Vector3Int(0, 1, -1),
-            new Vector3Int(1, 1, -1),
-
-            new Vector3Int(-1, 0, -1),
-            new Vector3Int(0, 0, -1),
-            new Vector3Int(1, 0, -1),
-
-            new Vector3Int(-1, -1, -1),
-            new Vector3Int(0, -1, -1),
-            new Vector3Int(1, -1, -1)
-        };
-
-        private static readonly Vector3Int[] AdjacentNeighbors =
-        {
-            new Vector3Int(1, 0, 0), new Vector3Int(-1, 0, 0),
-            new Vector3Int(0, 1, 0), new Vector3Int(0, -1, 0),
-            new Vector3Int(0, 0, 1), new Vector3Int(0, 0, -1)
-        };
+        public int Get(int x, int y, int z) => _density[Index(x, y, z)];
 
         private void Start()
         {
-            Random.InitState(seed);
-            _densityGrid = WhiteNoiseGrid(caveDimensions, fillPercentage);
-            _densityGridBuffer = new int[caveDimensions.x + 1, caveDimensions.y + 1, caveDimensions.z + 1];
-            
-            for (int i = 0; i < iterations; i++)
-            {
-                CaIteration(caveDimensions, _densityGrid, _densityGridBuffer, NeighborIndices, surviveThreshold,
-                    birthThreshold);
-                (_densityGrid, _densityGridBuffer) = (_densityGridBuffer, _densityGrid);
-            }
+            Generate();
+        }
 
-            SealBorder(_densityGrid);
-            KeepLargestAirRegion(caveDimensions, _densityGrid);
+        // Change "Use Burst Jobs" in the Inspector during Play mode, then run this from the component's context menu
+        [ContextMenu("Regenerate")]
+        public void Generate()
+        {
+            DisposeGrid();
+
+            var size = new int3(caveDimensions.x + 1, caveDimensions.y + 1, caveDimensions.z + 1);
+            int length = size.x * size.y * size.z;
+
+            double computeMs;
+            _density = useBurstJobs
+                ? GenerateWithJobs(size, length, out computeMs)
+                : GenerateManaged(size, length, out computeMs);
+
+            if (logTiming)
+            {
+                int solid = 0;
+                for (int i = 0; i < _density.Length; i++)
+                    if (_density[i] == 1)
+                        solid++;
+
+                Debug.Log($"[DensityGridCA] {(useBurstJobs ? "Burst jobs" : "Managed")}: {computeMs:F2} ms " +
+                          $"({size.x}x{size.y}x{size.z} points, {iterations} iterations, {solid} solid cells)");
+            }
 
             DensityFilled?.Invoke();
         }
 
-        private static int[,,] WhiteNoiseGrid(Vector3Int dimensions, float fillPercent)
+        private NativeArray<int> GenerateWithJobs(int3 size, int length, out double computeMs)
         {
-            int width = dimensions.x + 1;
-            int height = dimensions.y + 1;
-            int depth = dimensions.z + 1;
+            var timer = System.Diagnostics.Stopwatch.StartNew();
 
-            var grid = new int[width, height, depth];
+            // Two buffers for ping-pong. Every element gets written before it's read, so no need to clear them.
+            var a = new NativeArray<int>(length, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            var b = new NativeArray<int>(length, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
 
-            for (int z = 0; z < depth; z++)
+            // Chain the jobs with dependencies, then complete once at the end.
+            JobHandle handle = new WhiteNoiseJob
             {
-                for (int y = 0; y < height; y++)
+                seed = (uint)seed,
+                fillPercent = fillPercentage,
+                grid = a
+            }.Schedule(length, BatchSize);
+
+            for (int i = 0; i < iterations; i++)
+            {
+                handle = new CaIterationJob
                 {
-                    for (int x = 0; x < width; x++)
-                    {
-                        if (Random.value < fillPercent)
-                            grid[x, y, z] = 1;
-                        else
-                            grid[x, y, z] = 0;
-                    }
-                }
+                    input = a,
+                    output = b,
+                    size = size,
+                    surviveThreshold = surviveThreshold,
+                    birthThreshold = birthThreshold
+                }.Schedule(length, BatchSize, handle);
+
+                (a, b) = (b, a); // the result of this step is now in `a`
             }
 
-            return grid;
+            handle = new SealBorderJob { grid = a, size = size }.Schedule(length, BatchSize, handle);
+            handle = new KeepLargestAirRegionJob { grid = a, size = size }.Schedule(handle);
+
+            handle.Complete();
+
+            timer.Stop();
+            computeMs = timer.Elapsed.TotalMilliseconds;
+
+            b.Dispose();
+            return a;
         }
 
-        private static void CaIteration(Vector3Int dimensions, int[,,] grid, int[,,] gridBuffer,
-            Vector3Int[] neighborIndices, int sThreshold, int bThreshold)
+        private NativeArray<int> GenerateManaged(int3 size, int length, out double computeMs)
         {
-            int width = dimensions.x + 1;
-            int height = dimensions.y + 1;
-            int depth = dimensions.z + 1;
+            var timer = System.Diagnostics.Stopwatch.StartNew();
 
-            for (int z = 0; z < depth; z++)
+            var a = new int[length];
+            var b = new int[length];
+
+            DensityManaged.WhiteNoise(a, (uint)seed, fillPercentage);
+
+            for (int i = 0; i < iterations; i++)
             {
-                for (int y = 0; y < height; y++)
-                {
-                    for (int x = 0; x < width; x++)
-                    {
-                        Vector3Int cellIndex = new Vector3Int(x, y, z);
-                        int amountAlive = 0;
-
-                        foreach (var neighborIndex in neighborIndices)
-                        {
-                            Vector3Int neighbor = cellIndex + neighborIndex;
-
-                            if (neighbor.x < 0 || neighbor.x >= width ||
-                                neighbor.y < 0 || neighbor.y >= height ||
-                                neighbor.z < 0 || neighbor.z >= depth ||
-                                grid[neighbor.x, neighbor.y, neighbor.z] == 1)
-                            {
-                                amountAlive++;
-                            }
-                        }
-
-                        if (grid[x, y, z] == 1)
-                            gridBuffer[x, y, z] = amountAlive >= sThreshold ? 1 : 0;
-                        else
-                            gridBuffer[x, y, z] = amountAlive >= bThreshold ? 1 : 0;
-                    }
-                }
+                DensityManaged.CaIteration(a, b, size, surviveThreshold, birthThreshold);
+                (a, b) = (b, a); // the result of this step is now in `a`
             }
+
+            DensityManaged.SealBorder(a, size);
+            DensityManaged.KeepLargestAirRegion(a, size);
+
+            timer.Stop();
+            computeMs = timer.Elapsed.TotalMilliseconds;
+
+            // Copy into the NativeArray so the rest of the project (marching cubes, gizmos) doesn't care
+            // which path ran. This copy is not part of the measured time.
+            var result = new NativeArray<int>(length, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            result.CopyFrom(a);
+            return result;
         }
 
-        private static int FloodFill(Vector3Int dimensions, int[,,] grid, Vector3Int start, int newValue)
+        private void DisposeGrid()
         {
-            int width = dimensions.x + 1;
-            int height = dimensions.y + 1;
-            int depth = dimensions.z + 1;
-
-            int target = grid[start.x, start.y, start.z];
-            if (target == newValue) return 0;
-
-            var queue = new Queue<Vector3Int>();
-            grid[start.x, start.y, start.z] = newValue;
-            queue.Enqueue(start);
-            int count = 1;
-
-            while (queue.Count > 0)
-            {
-                Vector3Int cell = queue.Dequeue();
-
-                foreach (var offset in AdjacentNeighbors)
-                {
-                    Vector3Int n = cell + offset;
-
-                    if (n.x < 0 || n.x >= width ||
-                        n.y < 0 || n.y >= height ||
-                        n.z < 0 || n.z >= depth)
-                        continue;
-
-                    if (grid[n.x, n.y, n.z] != target)
-                        continue;
-
-                    grid[n.x, n.y, n.z] = newValue;
-                    queue.Enqueue(n);
-                    count++;
-                }
-            }
-
-            return count;
+            if (_density.IsCreated) _density.Dispose();
         }
 
-        private static void KeepLargestAirRegion(Vector3Int dimensions, int[,,] grid)
+        private void OnDestroy()
         {
-            int width = dimensions.x + 1;
-            int height = dimensions.y + 1;
-            int depth = dimensions.z + 1;
-
-            int nextLabel = 2;
-            int largestLabel = -1;
-            int largestSize = 0;
-
-            for (int z = 0; z < depth; z++)
-            for (int y = 0; y < height; y++)
-            for (int x = 0; x < width; x++)
-            {
-                if (grid[x, y, z] != 0) continue;
-
-                int size = FloodFill(dimensions, grid, new Vector3Int(x, y, z), nextLabel);
-                if (size > largestSize)
-                {
-                    largestSize = size;
-                    largestLabel = nextLabel;
-                }
-
-                nextLabel++;
-            }
-
-            for (int z = 0; z < depth; z++)
-            for (int y = 0; y < height; y++)
-            for (int x = 0; x < width; x++)
-            {
-                if (grid[x, y, z] >= 2)
-                    grid[x, y, z] = grid[x, y, z] == largestLabel ? 0 : 1;
-            }
+            DisposeGrid();
         }
 
-        private static void SealBorder(int[,,] grid)
-        {
-            int width = grid.GetLength(0);
-            int height = grid.GetLength(1);
-            int depth = grid.GetLength(2);
-
-            for (int z = 0; z < depth; z++)
-            for (int y = 0; y < height; y++)
-            for (int x = 0; x < width; x++)
-            {
-                if (x == 0 || y == 0 || z == 0 ||
-                    x == width - 1 || y == height - 1 || z == depth - 1)
-                    grid[x, y, z] = 1;
-            }
-        }
-        
         private void OnDrawGizmos()
         {
             if (toggleDebug) return;
-            if (_densityGrid == null || _densityGrid.Length == 0) return;
+            if (!_density.IsCreated) return;
 
             int width = caveDimensions.x + 1;
             int height = caveDimensions.y + 1;
             int depth = caveDimensions.z + 1;
 
+            // grid was built with other dimensions (changed in the Inspector during Play mode)
+            if (_density.Length != width * height * depth) return;
+
+            int wanted = switchDebugSphere ? 0 : 1;
+
             if (toggleSliceView)
             {
-                if (slice < depth)
-                    for (int y = 0; y < height; y++)
-                    {
-                        for (int x = 0; x < width; x++)
-                        {
-                            if (switchDebugSphere)
-                            {
-                                if (_densityGrid[x, y, slice] == 0)
-                                    Gizmos.DrawSphere(new Vector3(x, y, slice), debugSphereRadius);
-                            }
-                            else
-                            {
-                                if (_densityGrid[x, y, slice] == 1)
-                                    Gizmos.DrawSphere(new Vector3(x, y, slice), debugSphereRadius);
-                            }
-                        }
-                    }
+                if (slice >= depth) return;
+
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    if (_density[x + y * width + slice * width * height] == wanted)
+                        Gizmos.DrawSphere(new Vector3(x, y, slice), debugSphereRadius);
+                }
             }
             else
             {
                 for (int z = 0; z < depth; z++)
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
                 {
-                    for (int y = 0; y < height; y++)
-                    {
-                        for (int x = 0; x < width; x++)
-                        {
-                            if (switchDebugSphere)
-                            {
-                                if (_densityGrid[x, y, z] == 0)
-                                    Gizmos.DrawSphere(new Vector3(x, y, z), debugSphereRadius);
-                            }
-                            else
-                            {
-                                if (_densityGrid[x, y, z] == 1)
-                                    Gizmos.DrawSphere(new Vector3(x, y, z), debugSphereRadius);
-                            }
-                        }
-                    }
+                    if (_density[x + y * width + z * width * height] == wanted)
+                        Gizmos.DrawSphere(new Vector3(x, y, z), debugSphereRadius);
                 }
             }
         }

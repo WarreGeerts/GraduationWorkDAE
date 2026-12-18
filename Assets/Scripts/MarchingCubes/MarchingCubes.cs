@@ -1,5 +1,5 @@
 using System.Collections.Generic;
-using GraduationWorkDAE.CellularAutomata;
+using Unity.Collections;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Scripting;
@@ -11,77 +11,29 @@ namespace GraduationWorkDAE.MarchingCubes
     {
         static readonly ProfilerMarker SMeshCreationPerfMarker = new ProfilerMarker("MarchingCubes.CreateMesh");
 
-        //[SerializeField, RequiredMember] private DensityGridCA densityGrid;
         [SerializeField, RequiredMember] private MeshFilter meshFilter;
         [SerializeField, RequiredMember] private MeshCollider meshCollider;
 
         private const float IsoLevel = 0.5f;
 
-        /*private void OnEnable()
-        {
-            densityGrid.DensityFilled += OnDensityFilled;
-        }
-
-        private void OnDisable()
-        {
-            densityGrid.DensityFilled -= OnDensityFilled;
-        }
-
-        private void OnDensityFilled()
-        {
-            SMeshCreationPerfMarker.Begin();
-
-            if (densityGrid.Density == null) return;
-            int[,,] dGrid = densityGrid.Density;
-            int pad = 0;
-
-            List<Vector3> meshVertices = new List<Vector3>();
-            List<Vector3> meshNormals = new List<Vector3>();
-            List<int> meshIndices = new List<int>();
-
-            Vector3Int caveSize = densityGrid.Size;
-
-            // loop over every single point
-            for (int x = 0; x < caveSize.x; x++)
-            {
-                for (int y = 0; y < caveSize.y; y++)
-                {
-                    for (int z = 0; z < caveSize.z; z++)
-                    {
-                        // get cube index of cube
-                        int cubeIndex = GetCubeIndex(dGrid, pad, new Vector3Int(x, y, z));
-
-                        // get cut edges
-                        Vector3[] vertexPositions = GetCutEdges(dGrid, pad, new Vector3Int(x, y, z), cubeIndex,
-                            out var normals);
-
-                        // fill mesh Vertex- and IndexList
-                        FillLists(vertexPositions, cubeIndex, normals, ref meshVertices, ref meshIndices,
-                            ref meshNormals);
-                    }
-                }
-            }
-
-            // create mesh and assign
-            CreateMesh(meshVertices, meshIndices, meshNormals, ref meshFilter, ref meshCollider);
-
-            SMeshCreationPerfMarker.End();
-        }
-        */
-        
-        public void Build(int[,,] grid, Vector3Int start, Vector3Int end)
+        // size = amount of cells per axis (the CA's caveDimensions)
+        // the density grid has one more point than cells per axis, so its real size is size + 1
+        public void Build(NativeArray<int> density, Vector3Int size, Vector3Int start, Vector3Int end)
         {
             var vertices = new List<Vector3>();
             var normals = new List<Vector3>();
             var indices = new List<int>();
+
+            // width, height, depth of the flat density grid
+            Vector3Int dims = size + Vector3Int.one;
 
             for (int x = start.x; x < end.x; x++)
             for (int y = start.y; y < end.y; y++)
             for (int z = start.z; z < end.z; z++)
             {
                 var cell = new Vector3Int(x, y, z);
-                int cubeIndex = GetCubeIndex(grid, 0, cell);
-                Vector3[] edges = GetCutEdges(grid, 0, cell, cubeIndex, out var edgeNormals);
+                int cubeIndex = GetCubeIndex(density, dims, cell);
+                Vector3[] edges = GetCutEdges(density, dims, cell, cubeIndex, out var edgeNormals);
                 FillLists(edges, cubeIndex, edgeNormals, ref vertices, ref indices, ref normals);
             }
 
@@ -89,7 +41,13 @@ namespace GraduationWorkDAE.MarchingCubes
                 CreateMesh(vertices, indices, normals, ref meshFilter, ref meshCollider);
         }
 
-        private static int GetCubeIndex(int[,,] grid, int pad, Vector3Int point)
+        // flat index into the density grid, dims = (width, height, depth)
+        private static int Index(Vector3Int dims, int x, int y, int z)
+        {
+            return x + y * dims.x + z * dims.x * dims.y;
+        }
+
+        private static int GetCubeIndex(NativeArray<int> grid, Vector3Int dims, Vector3Int point)
         {
             int cubeIndex = 0;
 
@@ -100,9 +58,9 @@ namespace GraduationWorkDAE.MarchingCubes
                 Vector3Int pos = point + MarchingLists.CornerOffset[i];
 
                 // gets the density value of the position inside the grid
-                float density = grid[pos.x + pad, pos.y + pad, pos.z + pad];
+                float density = grid[Index(dims, pos.x, pos.y, pos.z)];
 
-                // if the density is bigger than or equal to 0 bit shift 1 into the position given by "i"
+                // if the density is bigger than or equal to the iso level bit shift 1 into the position given by "i"
                 if (density >= IsoLevel)
                 {
                     cubeIndex |= 1 << i;
@@ -113,7 +71,7 @@ namespace GraduationWorkDAE.MarchingCubes
             return cubeIndex;
         }
 
-        private static Vector3[] GetCutEdges(int[,,] grid, int pad, Vector3Int cell, int cubeIndex,
+        private static Vector3[] GetCutEdges(NativeArray<int> grid, Vector3Int dims, Vector3Int cell, int cubeIndex,
             out Vector3[] normals)
         {
             // An edge is only cut when one end is solid (positive) and the other is empty
@@ -133,16 +91,13 @@ namespace GraduationWorkDAE.MarchingCubes
                     // get the corner pair of the current edge
                     Vector2Int edgePair = MarchingLists.EdgePairs[i];
 
-                    // get the point position outside the grid
+                    // get the point position inside the grid
                     Vector3Int p1 = cell + MarchingLists.CornerOffset[edgePair.x];
                     Vector3Int p2 = cell + MarchingLists.CornerOffset[edgePair.y];
 
-                    Vector3Int p1Pad = cell + MarchingLists.CornerOffset[edgePair.x] + Vector3Int.one * pad;
-                    Vector3Int p2Pad = cell + MarchingLists.CornerOffset[edgePair.y] + Vector3Int.one * pad;
-
                     // get the density of both points
-                    float d1 = grid[p1Pad.x, p1Pad.y, p1Pad.z] - IsoLevel;
-                    float d2 = grid[p2Pad.x, p2Pad.y, p2Pad.z] - IsoLevel;
+                    float d1 = grid[Index(dims, p1.x, p1.y, p1.z)] - IsoLevel;
+                    float d2 = grid[Index(dims, p2.x, p2.y, p2.z)] - IsoLevel;
 
                     // get the fraction of both densities for interpolation
                     // one of these is always negative and the other positive, resulting in a fraction
@@ -151,8 +106,8 @@ namespace GraduationWorkDAE.MarchingCubes
                     float fraction = d1 / (d1 - d2);
 
                     // get gradient of the point
-                    Vector3 g1 = GradientAtOnePoint(grid, p1Pad);
-                    Vector3 g2 = GradientAtOnePoint(grid, p2Pad);
+                    Vector3 g1 = GradientAtOnePoint(grid, dims, p1);
+                    Vector3 g2 = GradientAtOnePoint(grid, dims, p2);
 
                     // interpolate the point using Lerp, and put it inside the vertexPosition "i"
                     vertexPositions[i] = Vector3.Lerp(p1, p2, fraction);
@@ -219,15 +174,19 @@ namespace GraduationWorkDAE.MarchingCubes
             mC.sharedMesh = mesh;
         }
 
-        private static Vector3 GradientAtOnePoint(int[,,] grid, Vector3Int point)
+        private static Vector3 GradientAtOnePoint(NativeArray<int> grid, Vector3Int dims, Vector3Int p)
         {
+            int xMax = dims.x - 1;
+            int yMax = dims.y - 1;
+            int zMax = dims.z - 1;
+
             return new Vector3(
-                grid[Mathf.Clamp(point.x + 1, 0, grid.GetLength(0) - 1), point.y, point.z] -
-                grid[Mathf.Clamp(point.x - 1, 0, grid.GetLength(0) - 1), point.y, point.z],
-                grid[point.x, Mathf.Clamp(point.y + 1, 0, grid.GetLength(1) - 1), point.z] -
-                grid[point.x, Mathf.Clamp(point.y - 1, 0, grid.GetLength(1) - 1), point.z],
-                grid[point.x, point.y, Mathf.Clamp(point.z + 1, 0, grid.GetLength(2) - 1)] -
-                grid[point.x, point.y, Mathf.Clamp(point.z - 1, 0, grid.GetLength(2) - 1)]
+                grid[Index(dims, Mathf.Clamp(p.x + 1, 0, xMax), p.y, p.z)] -
+                grid[Index(dims, Mathf.Clamp(p.x - 1, 0, xMax), p.y, p.z)],
+                grid[Index(dims, p.x, Mathf.Clamp(p.y + 1, 0, yMax), p.z)] -
+                grid[Index(dims, p.x, Mathf.Clamp(p.y - 1, 0, yMax), p.z)],
+                grid[Index(dims, p.x, p.y, Mathf.Clamp(p.z + 1, 0, zMax))] -
+                grid[Index(dims, p.x, p.y, Mathf.Clamp(p.z - 1, 0, zMax))]
             );
         }
     }
